@@ -44,8 +44,8 @@ def generate_text(model: SnailModel, tokenizer: PreTrainedTokenizer, prompt: str
         full_ids = prompt_ids + output_ids
         text = tokenizer.decode(full_ids)
         console.print("Prompt:")
-        console.print(prompt)
+        console.print(prompt, markup=False)
         console.print("Generated Text:")
-        console.print(text)
+        console.print(text, markup=False)
     end_time = time.time()
     console.print(f"Generation time: {end_time - start_time:.2f} seconds")

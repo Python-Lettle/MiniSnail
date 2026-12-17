@@ -14,7 +14,6 @@ from torch import Tensor
 from einops import rearrange, einsum
 
 from minisnail.config import SnailConfig
-from minisnail.debug import console
 
 def init_model(config: SnailConfig, device=None, dtype=None):
     '''Load a model using the options in config. \n
