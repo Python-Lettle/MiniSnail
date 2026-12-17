@@ -3,6 +3,7 @@ from minisnail.functions import cosine_schedule, cross_entropy_loss, optimizer_s
 from minisnail.config import SnailConfig, DEFAULT_CONFIG
 from minisnail.model import init_model
 from minisnail.dataset import get_dataloader, PretrainDataset
+from minisnail.data_files import check_paths
 from minisnail.util import setup_seed
 from minisnail.checkpoint import (
     data_signature, defer_interrupt, load_checkpoint, restore_checkpoint, save_checkpoint,
@@ -64,6 +65,7 @@ def train_lm(config: SnailConfig = DEFAULT_CONFIG, wandb_run = None, checkpoint 
     console.print(f"Mixed precision (AMP): {amp_dtype if use_amp else 'disabled (fp32)'}")
 
     # 2. Create dataloaders (torch official DataLoader)
+    check_paths(train_data_path, valid_data_path)
     train_loader = get_dataloader(
         train_data_path, block_size=context_length, batch_size=batch_size,
         seed=config.system.seed,

@@ -92,6 +92,13 @@ def train_sft(config: SnailConfig, run: wandb.Run, checkpoint: dict | None = Non
 
     # 2. Load datasets
     dataset = SFTDataset(input_ids_path, labels_path)
+    if dataset.input_ids.shape[1] > context_length:
+        raise ValueError(
+            f"SFT sequence length exceeds context_length={context_length}. "
+            f"Re-run preprocessing with --max_length {context_length}"
+        )
+    if dataset.skipped:
+        console.print(f"Skipped {dataset.skipped} SFT rows with no supervised tokens")
 
     if len(dataset) < 2:
         raise ValueError("SFT needs at least 2 samples with supervised tokens for training and validation")

@@ -235,3 +235,6 @@ valid_loss_curve.png
 output/
 
 .DS_Store
+
+# Dataset publication interrupted between file replacements
+*.npy.incomplete
