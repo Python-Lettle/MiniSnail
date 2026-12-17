@@ -251,24 +251,25 @@ class SnailModel(nn.Module):
                 top_k=50,
                 eos_token_id=2,
                 do_sample=True,
-                skip_prompt=True,        # ← 新增：默认只返回新生成的 token
+                skip_prompt=True,
                 ):
         if X.dim() == 1:
             X = X.unsqueeze(0)
         X = X.long()
-        original_length = X.size(-1)
+        # 仅对前向输入滑窗，返回序列独立保留完整的提示词和生成内容。
+        context_length = self.config.model.context_length
+        context = X[:, -context_length:]
+        output = [] if skip_prompt else [X]
 
         for _ in range(max_tokens):
-            X = X[:, -self.config.model.context_length:]
-
-            logits = self.forward(X)
+            logits = self.forward(context)
             next_token_logits = logits[:, -1] / temperature
 
             if do_sample:
                 # 在 temperature 缩放之后、top-k 之前加
                 if repetition_penalty > 1.0:
                     next_token_logits = self._apply_repetition_penalty(
-                        next_token_logits, X[0].tolist(), repetition_penalty
+                        next_token_logits, context[0].tolist(), repetition_penalty
                     )
                 if top_k:
                     topk_values, _ = torch.topk(next_token_logits, min(top_k, next_token_logits.size(-1)))
@@ -286,11 +287,10 @@ class SnailModel(nn.Module):
             if eos_token_id is not None and next_token_id.item() == eos_token_id:
                 break
 
-            X = torch.cat((X, next_token_id), dim=-1)
+            output.append(next_token_id)
+            context = torch.cat((context, next_token_id), dim=-1)[:, -context_length:]
 
-        if skip_prompt:
-            return X[:, original_length:]   # 只返回新生成的部分
-        return X                            # 返回完整序列
+        return torch.cat(output, dim=-1) if output else X[:, :0]
 
 
     def chat(self, message, tokenizer, history=None, **kwargs):

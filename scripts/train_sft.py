@@ -94,7 +94,7 @@ def train_sft(config: SnailConfig, run: wandb.Run, checkpoint: dict | None = Non
     dataset = SFTDataset(input_ids_path, labels_path)
 
     if len(dataset) < 2:
-        raise ValueError("SFT dataset must contain at least 2 samples")
+        raise ValueError("SFT needs at least 2 samples with supervised tokens for training and validation")
 
     valid_size = max(1, int(len(dataset) * 0.02))
     train_size = len(dataset) - valid_size
@@ -140,6 +140,9 @@ def train_sft(config: SnailConfig, run: wandb.Run, checkpoint: dict | None = Non
 
     # 4. Restore the last completed micro-batch, including any unstepped gradients.
     signature = data_signature("sft", train_loader, config, [input_ids_path, labels_path])
+    # Filtering can change the split even when rounding leaves train_size unchanged.
+    if dataset.skipped:
+        signature["skipped_sft_rows"] = dataset.skipped
     train_loss_monitor = LossMonitor(title="Train Loss Monitor", show_stats=False)
     valid_loss_monitor = LossMonitor(title="Valid Loss Monitor", show_stats=False)
     global_step = 0

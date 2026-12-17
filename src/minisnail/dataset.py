@@ -93,11 +93,11 @@ class PretrainDataset(Dataset):
 class SFTDataset(Dataset):
     def __init__(self, input_path, labels_path):
         self.input_ids = np.load(input_path)
-        self.labels    = np.load(labels_path)
+        self.labels = np.load(labels_path)
+        if self.input_ids.ndim != 2 or self.input_ids.shape != self.labels.shape:
+            raise ValueError("SFT input_ids and labels must have matching [samples, length] shapes")
 
-    def __len__(self):
-        return len(self.input_ids)
-
-    def __getitem__(self, index):
-        return (torch.tensor(self.input_ids[index], dtype=torch.long),
-                torch.tensor(self.labels[index], dtype=torch.long))
+        # Older .npy files can contain truncated conversations with no target.
+        # Check in chunks before random_split, without copying both data arrays.
+        valid = np.empty(len(self.labels), dtype=bool)
+        chunk_size = 8192

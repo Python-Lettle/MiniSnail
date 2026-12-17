@@ -6,17 +6,9 @@ SFT 数据预处理：将 jsonl 对话数据批量 tokenize，保存为 .npy 文
 """
 
 import os
-import json
 import argparse
-import numpy as np
-from tqdm import tqdm
-from transformers import AutoTokenizer
-from datasets import load_dataset
-from torch.utils.data import Dataset
-
-
-# 复用 SFTDataset 中的预处理逻辑
 import random
+import numpy as np
 
 # ============================================================
 # 名称替换规则（关键词过滤）
@@ -133,7 +125,31 @@ def _render_safely(tokenizer, messages, tools, fallback_conversation):
         )
 
 
+def generate_labels(input_ids, assistant_prefix, eos_id):
+    """仅监督 assistant 的回答和真实 EOS，输入尚未 padding。"""
+    if not assistant_prefix or eos_id is None:
+        raise ValueError("SFT requires an assistant prefix and EOS token")
+
+    labels = [-100] * len(input_ids)
+    i = 0
+    while i < len(input_ids):
+        if input_ids[i:i + len(assistant_prefix)] != assistant_prefix:
+            i += 1
+            continue
+        i += len(assistant_prefix)
+        while i < len(input_ids):
+            token = input_ids[i]
+            labels[i] = token
+            i += 1
+            if token == eos_id:
+                break
+    return labels
+
+
 def process(jsonl_path, tokenizer, max_length, output_dir, num_samples=None):
+    from datasets import load_dataset
+    from tqdm import tqdm
+
     os.makedirs(output_dir, exist_ok=True)
 
     # 加载数据
@@ -141,41 +157,30 @@ def process(jsonl_path, tokenizer, max_length, output_dir, num_samples=None):
     if num_samples:
         dataset = dataset.select(range(num_samples))
 
+    _write_dataset(tqdm(dataset, desc="Tokenizing SFT data"), tokenizer, max_length, output_dir)
+
+
+def _write_dataset(dataset, tokenizer, max_length, output_dir):
+    if max_length < 2:
+        raise ValueError("SFT max_length must be at least 2 for next-token prediction")
+    if not tokenizer.bos_token or tokenizer.eos_token_id is None:
+        raise ValueError("SFT ChatML requires BOS and EOS tokens")
+    assistant_prefix = tokenizer(
+        f"{tokenizer.bos_token}assistant\n", add_special_tokens=False
+    ).input_ids
+    pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
+
     total = len(dataset)
-    print(f"总样本数: {total}")
-
-    # bos_id / eos_id（和 SFTDataset 一致）
-    bos_id = tokenizer(f"{tokenizer.bos_token}assistant\n", add_special_tokens=False).input_ids
-    eos_id = tokenizer(f"{tokenizer.eos_token}\n", add_special_tokens=False).input_ids
-
-    def generate_labels(input_ids):
-        labels = [-100] * len(input_ids)
-        i = 0
-        while i < len(input_ids):
-            if input_ids[i:i + len(bos_id)] == bos_id:
-                start = i + len(bos_id)
-                end = start
-                while end < len(input_ids):
-                    if input_ids[end:end + len(eos_id)] == eos_id:
-                        break
-                    end += 1
-                for j in range(start, min(end + len(eos_id), len(input_ids))):
-                    labels[j] = input_ids[j]
-                i = end + len(eos_id) if end < len(input_ids) else len(input_ids)
-            else:
-                i += 1
-        return labels
-
-    # 统计
+    kept = 0
     tool_call_count = 0
 
-    # 预分配数组
-    input_ids_arr = np.zeros((total, max_length), dtype=np.int32)
+    input_ids_arr = np.full((total, max_length), pad_id, dtype=np.int32)
     labels_arr    = np.full((total, max_length), -100, dtype=np.int32)
 
     # 逐条处理
-    for idx in tqdm(range(total), desc="Tokenizing SFT data"):
-        sample = dataset[idx]
+    for sample in dataset:
+        if not sample.get("conversations"):
+            continue
         # 关键词过滤：替换模型名称/作者等（与 MiniMind 解耦）
         sample["conversations"] = apply_name_filter(sample["conversations"])
         conversation = pre_processing_chat(sample["conversations"])
@@ -187,7 +192,6 @@ def process(jsonl_path, tokenizer, max_length, output_dir, num_samples=None):
         tools = extract_tools(conversation)
 
         if tools:
-            tool_call_count += 1
             # 工具调用数据：保留原始结构，传 tools 参数让 template 渲染
             messages = conversation
             prompt = _render_safely(
@@ -206,15 +210,21 @@ def process(jsonl_path, tokenizer, max_length, output_dir, num_samples=None):
 
         prompt = post_processing_chat(prompt)
 
-        # tokenize
-        tokens = tokenizer(prompt).input_ids[:max_length]
-        # pad
-        tokens = tokens + [tokenizer.pad_token_id] * (max_length - len(tokens))
-        # labels
-        labels = generate_labels(tokens)
+        tokens = tokenizer(prompt, add_special_tokens=False).input_ids[:max_length]
+        labels = generate_labels(tokens, assistant_prefix, tokenizer.eos_token_id)
+        # 训练时 logits[:, :-1] 对应 labels[:, 1:]，第 0 位不参与损失。
+        if not any(label != -100 for label in labels[1:]):
+            continue
+        input_ids_arr[kept, :len(tokens)] = tokens
+        labels_arr[kept, :len(tokens)] = labels
+        kept += 1
+        if tools:
+            tool_call_count += 1
 
-        input_ids_arr[idx] = np.array(tokens, dtype=np.int32)
-        labels_arr[idx]    = np.array(labels, dtype=np.int32)
+    if kept == 0:
+        raise ValueError("No supervised SFT tokens. Check max_length and the assistant chat template.")
+    input_ids_arr = input_ids_arr[:kept]
+    labels_arr = labels_arr[:kept]
 
     # 保存
     input_path = os.path.join(output_dir, "sft_input_ids.npy")
@@ -222,7 +232,7 @@ def process(jsonl_path, tokenizer, max_length, output_dir, num_samples=None):
     np.save(input_path, input_ids_arr)
     np.save(labels_path, labels_arr)
 
-    print(f"预处理完成")
+    print(f"预处理完成，共 {total} 条，保留 {kept} 条，跳过无有效监督标签的样本 {total - kept} 条")
     print(f"   input_ids: {input_path} → shape {input_ids_arr.shape}")
     print(f"   labels:    {labels_path} → shape {labels_arr.shape}")
     if tool_call_count > 0:
@@ -230,20 +240,10 @@ def process(jsonl_path, tokenizer, max_length, output_dir, num_samples=None):
 
 
 if __name__ == "__main__":
+    from transformers import AutoTokenizer
+
     parser = argparse.ArgumentParser()
     parser.add_argument("--data_path", default="./data/sft_t2t_mini.jsonl")
     parser.add_argument("--tokenizer_root", default="./model/minimind")
     parser.add_argument("--max_length", type=int, default=512)
     parser.add_argument("--output_dir", default="./data")
-    parser.add_argument("--num_samples", type=int, default=None,
-                        help="调试时可指定小数量，比如 1000 条看效果")
-    args = parser.parse_args()
-
-    tokenizer = AutoTokenizer.from_pretrained(
-        args.tokenizer_root, local_files_only=True, trust_remote_code=True
-    )
-    if tokenizer.pad_token is None:
-        tokenizer.pad_token = tokenizer.eos_token
-
-    random.seed(42)
-    process(args.data_path, tokenizer, args.max_length, args.output_dir, args.num_samples)
