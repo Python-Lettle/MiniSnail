@@ -217,6 +217,9 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
+# Trae
+.trae/
+
 # Encoded dataset
 *.npy
 
@@ -230,3 +233,5 @@ valid_loss_curve.png
 *.jsonl
 
 output/
+
+.DS_Store

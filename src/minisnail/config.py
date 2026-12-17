@@ -98,13 +98,16 @@ class SnailConfig:
     wandb: WandbConfig = field(default_factory=WandbConfig)
 
     def get_torch_dtype(self):
-        """Get torch.dtype from system.dtype string. Returns (model_dtype, amp_dtype)."""
+        """Keep trainable parameters in FP32. Only CUDA autocast uses lower precision."""
         dtype_map = {
-            "float32": (torch.float32, None),
-            "bfloat16": (torch.bfloat16, torch.bfloat16),
-            "float16": (torch.float16, torch.float16),
+            "float32": None,
+            "bfloat16": torch.bfloat16,
+            "float16": torch.float16,
         }
-        return dtype_map.get(self.system.dtype, (torch.float32, None))
+        if self.system.dtype not in dtype_map:
+            raise ValueError(f"Unsupported system.dtype: {self.system.dtype}")
+        amp_dtype = dtype_map[self.system.dtype] if torch.device(self.system.device).type == "cuda" else None
+        return torch.float32, amp_dtype
 
     @classmethod
     def from_dict(cls, config_dict: dict) -> "SnailConfig":

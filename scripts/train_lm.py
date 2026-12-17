@@ -1,75 +1,18 @@
 from minisnail.debug import console, DEBUG, LossMonitor
-from minisnail.functions import cross_entropy_loss, cosine_schedule, gradient_clipping
+from minisnail.functions import cosine_schedule, cross_entropy_loss, optimizer_step
 from minisnail.config import SnailConfig, DEFAULT_CONFIG
 from minisnail.model import init_model
-from minisnail.dataset import get_dataloader
+from minisnail.dataset import get_dataloader, PretrainDataset
 from minisnail.util import setup_seed
+from minisnail.checkpoint import (
+    data_signature, defer_interrupt, load_checkpoint, restore_checkpoint, save_checkpoint,
+)
 import torch
-from typing import IO, BinaryIO
-import numpy as np
 import os
 import time
 import random
 import argparse
 import wandb
-
-def save_checkpoint(
-	model: torch.nn.Module,
-    optimizer: torch.optim.Optimizer,
-    global_step: int,
-    epoch: int,
-    run: wandb.Run,
-    out: str | os.PathLike | BinaryIO | IO[bytes],
-):
-    """
-    Given a model, optimizer, and an iteration number, serialize them to disk.
-
-    Args:
-        model (torch.nn.Module): Serialize the state of this model.
-        optimizer (torch.optim.Optimizer): Serialize the state of this optimizer.
-        global_step (int): Serialize this value, which represents the number of training iterations
-            we've completed.
-        epoch (int): Current epoch index.
-        out (str | os.PathLike | BinaryIO | IO[bytes]): Path or file-like object to serialize the model, optimizer, and iteration to.
-    """
-    # 1. Prepare the file to save the checkpoint
-    if isinstance(out, str) or isinstance(out, os.PathLike):
-        out = open(out, 'wb')
-
-    # 2. Save the model state to the file
-    torch.save(
-        {
-            'model_state_dict': model.state_dict(),
-            'optimizer_state_dict': optimizer.state_dict(),
-            'global_step': global_step,
-            'epoch': epoch,
-            'wandb_id': run.id,
-        },
-        out
-    )
-    # 3. Close the file
-    out.close()
-
-def load_checkpoint(
-    src: str | os.PathLike | BinaryIO | IO[bytes],
-) -> dict[str, any]:
-    """
-    Given a serialized checkpoint (path or file-like object), restore the
-    serialized state to the given model and optimizer.
-    Return the checkpoint state.
-
-    Args:
-        src (str | os.PathLike | BinaryIO | IO[bytes]): Path or file-like object to serialized checkpoint.
-    Returns:
-        dict[str, any]: A dictionary of the checkpoint state.
-    """
-    # Load the checkpoint from the file or object
-    if isinstance(src, str) or isinstance(src, os.PathLike):
-        src = open(src, 'rb')
-    # Load the model state from the checkpoint
-    checkpoint = torch.load(src, weights_only=False)
-
-    return checkpoint
 
 def train_lm(config: SnailConfig = DEFAULT_CONFIG, wandb_run = None, checkpoint = None):
     setup_seed(config.system.seed)
@@ -123,11 +66,10 @@ def train_lm(config: SnailConfig = DEFAULT_CONFIG, wandb_run = None, checkpoint 
     # 2. Create dataloaders (torch official DataLoader)
     train_loader = get_dataloader(
         train_data_path, block_size=context_length, batch_size=batch_size,
+        seed=config.system.seed,
     )
-    valid_loader = get_dataloader(
-        valid_data_path, block_size=context_length, batch_size=batch_size,
-        shuffle=False, drop_last=False,
-    )
+    valid_dataset = PretrainDataset(valid_data_path, block_size=context_length)
+    console.print(f"[Validation] num_samples: {len(valid_dataset)}")
 
     steps_per_epoch = len(train_loader)
     total_steps = steps_per_epoch * epochs
@@ -137,30 +79,34 @@ def train_lm(config: SnailConfig = DEFAULT_CONFIG, wandb_run = None, checkpoint 
 
     # 3. Create the model and optimizer
     model = init_model(config, device=device, dtype=model_dtype)
-    if config.training.from_weight:
+    if checkpoint is None and config.training.from_weight:
         model.load_state_dict(torch.load(config.training.from_weight, weights_only=False))
         console.print("[yellow]Loading model from weight:", config.training.from_weight)
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, betas=betas, eps=1e-8, weight_decay=weight_decay)
 
-    # 4. Load checkpoint
-    start_epoch = 0
-    global_step = 0
-    if checkpoint is not None:
-        model.load_state_dict(checkpoint['model_state_dict'])
-        optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
-        global_step = checkpoint['global_step']
-        start_epoch = global_step // steps_per_epoch if steps_per_epoch > 0 else 0
-        console.print("Load checkpoint from global_step:", global_step)
+    scaler = torch.amp.GradScaler("cuda", enabled=amp_dtype == torch.float16)
 
+    # 4. Restore the last completed micro-batch, including any unstepped gradients.
+    signature = data_signature("lm", train_loader, config, [train_data_path])
     train_loss_monitor = LossMonitor(title="Train Loss Monitor", show_stats=False)
     valid_loss_monitor = LossMonitor(title="Valid Loss Monitor", show_stats=False)
+    global_step = 0
+    current_lr = lr
+    if checkpoint is not None:
+        global_step = restore_checkpoint(checkpoint, model, optimizer, signature, scaler=scaler)
+        if global_step > total_steps:
+            raise ValueError("Checkpoint exceeds configured number of training steps")
+        valid_loss_monitor.min_loss = checkpoint["best_val_loss"]
+        current_lr = checkpoint["current_lr"]
+
+    start_epoch, resume_batch = divmod(global_step, steps_per_epoch)
+    console.print(f"Starting at epoch {start_epoch}, batch {resume_batch}")
+    has_pending_grads = global_step % accumulation_steps != 0
+    updating = False
+    model.train()
 
     # 5. Train the model
-    console.print("Training start at epoch", start_epoch)
-    has_pending_grads = False
-    min_loss = float('inf')
-    model.train()
     try:
         for epoch in range(start_epoch, epochs):
             console.print(f"\n{'='*40}")
@@ -171,42 +117,39 @@ def train_lm(config: SnailConfig = DEFAULT_CONFIG, wandb_run = None, checkpoint 
             epoch_steps = 0
             epoch_start = time.time()
 
-            for step, (inputs, targets) in enumerate(train_loader):
+            offset = resume_batch * batch_size if epoch == start_epoch else 0
+            train_loader.sampler.set_epoch(epoch, offset)
+            for inputs, targets in train_loader:
                 inputs, targets = inputs.to(device), targets.to(device)
-                global_step += 1
-                epoch_steps += 1
+                next_step = global_step + 1
 
                 with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                     logits = model(inputs)
                     loss = cross_entropy_loss(logits, targets)
 
-                # Gradient accumulation: scale loss so gradients average correctly
-                scaled_loss = loss / accumulation_steps
-                scaled_loss.backward()
-                has_pending_grads = True
+                with defer_interrupt():
+                    updating = True
+                    # Gradient accumulation: scale loss so gradients average correctly
+                    scaler.scale(loss / accumulation_steps).backward()
+                    has_pending_grads = True
 
-                # Learning rate scheduling (computed every iteration for logging)
-                current_lr = cosine_schedule(
-                    global_step,
-                    max_learning_rate=config.scheduler.max_learning_rate,
-                    min_learning_rate=config.scheduler.min_learning_rate,
-                    warmup_iters=config.scheduler.warmup_iters,
-                    cosine_cycle_iters=config.scheduler.cosine_cycle_iters,
-                )
+                    # Learning rate scheduling (computed every iteration for logging)
+                    current_lr = cosine_schedule(
+                        next_step,
+                        max_learning_rate=config.scheduler.max_learning_rate,
+                        min_learning_rate=config.scheduler.min_learning_rate,
+                        warmup_iters=config.scheduler.warmup_iters,
+                        cosine_cycle_iters=config.scheduler.cosine_cycle_iters,
+                    )
 
-                # Perform optimizer step every accumulation_steps iterations
-                if global_step % accumulation_steps == 0:
-                    # Gradient clipping
-                    gradient_clipping(model.parameters(), config.training.gradient_clip)
+                    if next_step % accumulation_steps == 0:
+                        optimizer_step(model, optimizer, scaler, current_lr, config.training.gradient_clip)
+                        has_pending_grads = False
 
-                    # Update learning rate
-                    for param_group in optimizer.param_groups:
-                        param_group["lr"] = current_lr
+                    global_step = next_step
+                    updating = False
 
-                    optimizer.step()
-                    optimizer.zero_grad()
-                    has_pending_grads = False
-
+                epoch_steps += 1
                 epoch_loss += loss.item()
                 train_loss_monitor.add_loss(global_step, loss.item())
 
@@ -231,17 +174,14 @@ def train_lm(config: SnailConfig = DEFAULT_CONFIG, wandb_run = None, checkpoint 
                 if global_step % valid_interval == 0:
                     model.eval()
                     with torch.no_grad():
-                        val_losses = []
-                        # 随机采样 valid batches，避免固定取数据集开头造成的偏置
-                        valid_indices = random.sample(range(len(valid_loader)), min(20, len(valid_loader)))
-                        for vi in valid_indices:
-                            inputs_val, targets_val = valid_loader.dataset[vi]
-                            inputs_val, targets_val = inputs_val.unsqueeze(0).to(device), targets_val.unsqueeze(0).to(device)
-                            with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                                val_logits = model(inputs_val)
-                            val_loss = cross_entropy_loss(val_logits, targets_val)
-                            val_losses.append(val_loss.item())
-                        val_loss_mean = np.mean(val_losses)
+                        # 在整个验证集上随机采样，避免只验证数据集开头的一段
+                        val_count = min(20, len(valid_dataset))
+                        valid_indices = random.sample(range(len(valid_dataset)), val_count)
+                        inputs_val = torch.stack([valid_dataset[i][0] for i in valid_indices]).to(device)
+                        targets_val = torch.stack([valid_dataset[i][1] for i in valid_indices]).to(device)
+                        with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+                            val_logits = model(inputs_val)
+                            val_loss_mean = cross_entropy_loss(val_logits, targets_val).item()
                         is_min_loss = valid_loss_monitor.add_loss(global_step, val_loss_mean)
                         console.print(f"VALID mean loss: {val_loss_mean:.4f}")
 
@@ -263,35 +203,26 @@ def train_lm(config: SnailConfig = DEFAULT_CONFIG, wandb_run = None, checkpoint 
                 f"Time: {epoch_time:.1f} min"
             )
 
-    except AssertionError as e:
-        console.print(f"AssertionError at global_step {global_step} / {total_steps}: {e}")
-        console.print(f"Max token ID: {inputs.max()}")
-        console.print(f"Max token ID: {targets.max()}")
-        save_checkpoint(model, optimizer, global_step, epoch, wandb_run, os.path.join(save_model_dir, "checkpoint.pt"))
+    except (KeyboardInterrupt, Exception) as exc:
+        if updating:
+            # An exception inside backward/step may leave partial gradients or weights.
+            raise
+        save_checkpoint(
+            model, optimizer, global_step, wandb_run, os.path.join(save_model_dir, "checkpoint.pt"),
+            signature=signature, best_val_loss=valid_loss_monitor.min_loss, current_lr=current_lr,
+            scaler=scaler,
+        )
         console.print(f"Checkpoint saved at global_step {global_step} / {total_steps}")
-        console.print("="*50)
-        return
-    except KeyboardInterrupt:
-        console.print(f"KeyboardInterrupt at global_step {global_step} / {total_steps}")
-        save_checkpoint(model, optimizer, global_step, epoch, wandb_run, os.path.join(save_model_dir, "checkpoint.pt"))
-        console.print(f"Checkpoint saved at global_step {global_step} / {total_steps}")
-        console.print("="*50)
-        return
-    except Exception as e:
-        console.print(f"Error at global_step {global_step} / {total_steps}: {e}")
-        save_checkpoint(model, optimizer, global_step, epoch, wandb_run, os.path.join(save_model_dir, "checkpoint.pt"))
-        console.print(f"Checkpoint saved at global_step {global_step} / {total_steps}")
-        console.print("="*50)
+        if not isinstance(exc, KeyboardInterrupt):
+            raise
         return
 
     # Apply remaining accumulated gradients from the last partial accumulation cycle
     if has_pending_grads:
-        gradient_clipping(model.parameters(), config.training.gradient_clip)
-        for param_group in optimizer.param_groups:
-            param_group["lr"] = current_lr
-        optimizer.step()
-        optimizer.zero_grad()
-        console.print("Applied final optimizer step for remaining accumulated gradients")
+        optimizer_step(
+            model, optimizer, scaler, current_lr, config.training.gradient_clip,
+            correction=accumulation_steps / (global_step % accumulation_steps),
+        )
 
     # 6. Save model
     final_path = os.path.join(save_model_dir, "model_new.pt")
@@ -299,8 +230,10 @@ def train_lm(config: SnailConfig = DEFAULT_CONFIG, wandb_run = None, checkpoint 
     console.print(f"Model saved to {final_path}")
 
     # 7. Loss curve
-    train_loss_monitor.finalize(save_path=os.path.join(save_model_dir, "train_loss_curve.png"))
-    valid_loss_monitor.finalize(save_path=os.path.join(save_model_dir, "valid_loss_curve.png"))
+    if train_loss_monitor.losses:
+        train_loss_monitor.finalize(save_path=os.path.join(save_model_dir, "train_loss_curve.png"))
+    if valid_loss_monitor.losses:
+        valid_loss_monitor.finalize(save_path=os.path.join(save_model_dir, "valid_loss_curve.png"))
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Train Language Model")

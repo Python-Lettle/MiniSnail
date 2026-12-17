@@ -1,8 +1,16 @@
+'''
+Author: Lettle && 1071445082@qq.com
+LastEditors: Lettle && 1071445082@qq.com
+LastEditTime: 2026-12-17 15:55:37
+Copyright: MIT License
+Description: 
+'''
 import torch
+import torch.nn.functional as F
 import math
 from einops import einsum
 from torch import Tensor
-from jaxtyping import Int, Float , Bool
+from jaxtyping import Float, Bool
 from collections.abc import Iterable
 
 def silu(x: Tensor) -> Tensor:
@@ -35,46 +43,15 @@ def scaled_dot_product_attention(
 
     return result
 
-def cross_entropy_loss(logits: Float[Tensor, " batch_size vocab_size"], targets: Int[Tensor, " batch_size"]) -> Float[Tensor, ""]:
-    """
-    Calculate cross-entropy loss
+def cross_entropy_loss(logits: Tensor, targets: Tensor, *, reduction="mean") -> Tensor:
+    """Cross entropy for aligned [..., vocab] logits and [...] targets."""
+    return F.cross_entropy(
+        logits.reshape(-1, logits.size(-1)).float(),
+        targets.reshape(-1),
+        ignore_index=-100,
+        reduction=reduction,
+    )
 
-    Args:
-        logits (Float[Tensor, "batch_size vocab_size"]): logits[i][j] is the
-            unnormalized logit of jth class for the ith example.
-        targets (Int[Tensor, "batch_size"]): Tensor of shape (batch_size,) with the index of the correct class.
-            Each value must be between 0 and `num_classes - 1`.
-
-    Returns:
-        Float[Tensor, ""]: The average cross-entropy loss across examples.
-    """    
-    # 1. Compute log_softmax (numerically stable version)
-    # Subtract max value to avoid exponentiation overflow (supports any input dimension)
-    logits_max = logits.max(dim=-1, keepdim=True).values
-    shifted_logits = logits - logits_max
-    
-    # Compute log_sum_exp
-    exp_logits = torch.exp(shifted_logits)
-    sum_exp = exp_logits.sum(dim=-1, keepdim=True)
-    log_sum_exp = torch.log(sum_exp)
-    
-    # 2. Compute log_softmax: log(exp(shifted_logits) / sum(exp(shifted_logits)))
-    log_softmax = shifted_logits - log_sum_exp
-    
-    # 2. Extract log-probabilities of target classes
-    # Use gather to collect values at target positions from log_softmax
-    # targets need to be reshaped to match gather operation (collecting along last dim)
-    targets_reshaped = targets.unsqueeze(-1)  # Shape from [batch, seq] to [batch, seq, 1]
-
-    # Collect target values along last dim (class dim)
-    target_log_probs = torch.gather(log_softmax, dim=-1, index=targets_reshaped)
-    target_log_probs = target_log_probs.squeeze(-1)  # Remove last dim
-    
-    # 3. Calculate negative log-likelihood and average
-    target_log_probs = -target_log_probs
-    loss = target_log_probs.mean()
-    
-    return loss
 
 def cosine_schedule(
     it: int,
@@ -113,24 +90,31 @@ def cosine_schedule(
 def gradient_clipping(
     parameters: Iterable[torch.nn.Parameter],
     max_l2_norm: float,
-    eps: float = 1e-6,
+    *,
+    error_if_nonfinite: bool = True,
 ):
-    '''
-    Gradient clipping function
+    return torch.nn.utils.clip_grad_norm_(
+        parameters,
+        max_norm=max_l2_norm,
+        norm_type=2.0,
+        error_if_nonfinite=error_if_nonfinite,
+    )
 
-    Args:
-        parameters (Iterable[torch.nn.Parameter]): collection of trainable parameters.
-        max_l2_norm (float): a positive value containing the maximum l2-norm.
-    '''
-    # 1. Calculate the l2 norm of the gradient tensor for parameters
-    grads = [parameter.grad.view(-1) for parameter in parameters if parameter.grad is not None]
-    grads = torch.cat(grads)
-    l2_norms = grads.norm().item()
 
-    # 2. Check if clipping is needed
-    scale = max_l2_norm / (l2_norms + eps)
-    if l2_norms > max_l2_norm:
-        # Clip the gradients
-        for parameter in parameters:
-            if parameter.grad is not None:
-                parameter.grad.mul_(scale)
+def optimizer_step(model, optimizer, scaler, lr, max_norm, *, correction=1.0):
+    """Finish one accumulation group, including a short final group."""
+    if correction != 1.0:
+        # Account for losses divided by the full group size. Do this before
+        # unscale_ so GradScaler also checks the corrected gradients for overflow.
+        for param in model.parameters():
+            if param.grad is not None:
+                param.grad.mul_(correction)
+
+    scaler.unscale_(optimizer)
+    # FP16 overflow is handled by GradScaler skipping this step and backing off.
+    gradient_clipping(model.parameters(), max_norm, error_if_nonfinite=not scaler.is_enabled())
+    for group in optimizer.param_groups:
+        group["lr"] = lr
+    scaler.step(optimizer)
+    scaler.update()
+    optimizer.zero_grad(set_to_none=True)

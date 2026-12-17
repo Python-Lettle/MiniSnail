@@ -1,3 +1,10 @@
+'''
+Author: Lettle && 1071445082@qq.com
+LastEditors: Lettle && 1071445082@qq.com
+LastEditTime: 2026-12-17 15:55:26
+Copyright: MIT License
+Description: 
+'''
 import os
 import torch
 import torch.nn as nn
@@ -29,7 +36,11 @@ class PWFFN(nn.Module):
             torch.empty(d_model, d_ff, device=device, dtype=dtype), requires_grad=True) 
         self.W3: Float[Tensor, " d_ff d_model"] = nn.Parameter(
             torch.empty(d_ff, d_model, device=device, dtype=dtype), requires_grad=True)
-    
+
+        # torch.empty 只分配内存不清零，必须显式初始化，否则从零训练时前向用的是未定义数值
+        for weight in (self.W1, self.W2, self.W3):
+            nn.init.normal_(weight, mean=0.0, std=0.02)
+
     def forward(self, x: Float[Tensor, " ... d_model"]) -> Float[Tensor, " ... d_model"]:
         '''
             FFN(x) = SwiGLU(x, w1, w2, w3) = w2( SiLU(w1 * x) ⊙ (w3 * x) )
@@ -104,7 +115,9 @@ class RotaryPositionalEmbedding(nn.Module):
         x1_rot = cos * x1 - sin * x2
         x2_rot = sin * x1 + cos * x2
         result = torch.stack((x1_rot, x2_rot), dim=-1).flatten(-2)
-        return result
+        # FP32 trigonometric buffers promote the rotation under autocast.
+        # SDPA requires the rotated Q/K and projected V to share a dtype.
+        return result.to(dtype=x.dtype)
 
 class MultiHeadSelfAttention(nn.Module):
     def __init__(self, d_model: int, num_heads: int, rope_embedding=None, device=None, dtype=None):
@@ -217,6 +230,19 @@ class SnailModel(nn.Module):
         output = self.output(X)
         return output
 
+    @staticmethod
+    def _apply_repetition_penalty(logits: torch.Tensor, token_ids, penalty: float) -> torch.Tensor:
+        '''
+            Apply repetition penalty to the last-step logits.
+            For a repeated token, a positive logit is divided and a negative logit is multiplied by
+            the penalty, so that both signs become less likely to be sampled again.
+        '''
+        logits = logits.clone()
+        for token_id in token_ids:
+            value = logits[:, token_id]
+            logits[:, token_id] = torch.where(value > 0, value / penalty, value * penalty)
+        return logits
+
     @torch.no_grad()
     def generate(self, X: torch.Tensor,
                 max_tokens=8192,
@@ -241,9 +267,9 @@ class SnailModel(nn.Module):
             if do_sample:
                 # 在 temperature 缩放之后、top-k 之前加
                 if repetition_penalty > 1.0:
-                    # 对已生成的 token 的 logits 打折
-                    for token_id in X[0].tolist():
-                        next_token_logits[:, token_id] /= repetition_penalty
+                    next_token_logits = self._apply_repetition_penalty(
+                        next_token_logits, X[0].tolist(), repetition_penalty
+                    )
                 if top_k:
                     topk_values, _ = torch.topk(next_token_logits, min(top_k, next_token_logits.size(-1)))
                     threshold = topk_values[:, -1].unsqueeze(-1)
@@ -268,7 +294,13 @@ class SnailModel(nn.Module):
 
 
     def chat(self, message, tokenizer, history=None, **kwargs):
-        messages = history or []
+        '''
+            Single- or multi-turn chat.
+            The given history is never modified. Returns (response, messages), where messages is a
+            new list holding the whole conversation including this turn, ready to be passed back as
+            history for the next turn.
+        '''
+        messages = list(history or [])
         messages.append({"role": "user", "content": message})
 
         # 手动构造 prompt：用模板渲染对话，但不加 generation_prompt
@@ -294,4 +326,5 @@ class SnailModel(nn.Module):
             output_ids[0],
             skip_special_tokens=True,
         )
-        return response
+        messages.append({"role": "assistant", "content": response})
+        return response, messages

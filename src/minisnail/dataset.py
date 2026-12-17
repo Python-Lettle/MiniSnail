@@ -1,9 +1,15 @@
 import os
 import torch
-import random
+import signal
 import numpy as np
 from torch.utils.data import Dataset, DataLoader
 from minisnail.debug import console
+from minisnail.checkpoint import EpochSampler
+
+
+def _ignore_worker_interrupt(worker_id):
+    # The training process saves a coherent checkpoint before shutting down workers.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
 
 def get_dataloader(
     data_path: str,
@@ -12,17 +18,22 @@ def get_dataloader(
     num_workers: int | None = None,
     shuffle: bool = True,
     drop_last: bool = True,
+    seed: int | None = None,
 ):
     if num_workers is None:
         num_workers = max(1, (os.cpu_count() or 4) // 2)
 
     dataset = PretrainDataset(data_path, block_size)
+    sampler = EpochSampler(dataset, seed) if shuffle and seed is not None else None
     console.print(f"[DataLoader] num_samples: {len(dataset)}, num_workers={num_workers}, shuffle={shuffle}, drop_last={drop_last}")
 
     dataloader = DataLoader(
         dataset,
         batch_size=batch_size,
-        shuffle=shuffle,
+        shuffle=shuffle and sampler is None,
+        sampler=sampler,
+        generator=torch.Generator().manual_seed(seed) if seed is not None else None,
+        worker_init_fn=_ignore_worker_interrupt if sampler is not None else None,
         num_workers=num_workers,
         pin_memory=True,
         drop_last=drop_last,
