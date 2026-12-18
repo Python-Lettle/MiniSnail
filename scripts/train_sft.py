@@ -1,17 +1,16 @@
 import os
 import time
-import wandb
-import argparse
 import torch
 from torch.utils.data import DataLoader, random_split
 
 from minisnail.debug import console, LossMonitor
 from minisnail.functions import cosine_schedule, cross_entropy_loss, optimizer_step
 from minisnail.util import setup_seed
+from minisnail.training import training_main
 from minisnail.checkpoint import (
-    EpochSampler, data_signature, defer_interrupt, load_checkpoint, restore_checkpoint, save_checkpoint,
+    EpochSampler, data_signature, defer_interrupt, restore_checkpoint, save_checkpoint,
 )
-from minisnail.config import SnailConfig, DEFAULT_CONFIG
+from minisnail.config import SnailConfig
 from minisnail.dataset import SFTDataset
 from minisnail.model import init_model
 
@@ -43,7 +42,7 @@ def evaluate(model, valid_loader, device, amp_dtype=None):
     finally:
         model.train()
 
-def train_sft(config: SnailConfig, run: wandb.Run, checkpoint: dict | None = None):
+def train_sft(config: SnailConfig, run=None, checkpoint: dict | None = None):
     setup_seed(config.system.seed)
     # 1. Prepare training parameters
     input_ids_path = config.data.input_ids_path
@@ -215,7 +214,6 @@ def train_sft(config: SnailConfig, run: wandb.Run, checkpoint: dict | None = Non
                 epoch_steps += 1
                 train_loss_monitor.add_loss(global_step, loss.item())
 
-                # Wandb logging
                 if run is not None:
                     run.log({
                         "train/loss": loss.item(),
@@ -240,7 +238,6 @@ def train_sft(config: SnailConfig, run: wandb.Run, checkpoint: dict | None = Non
                         is_min_loss = valid_loss_monitor.add_loss(global_step, val_loss_mean)
                         console.print(f"VALID mean loss: {val_loss_mean:.4f}")
 
-                        # Wandb logging
                         if run is not None:
                             run.log({"valid/loss": val_loss_mean}, step=global_step)
 
@@ -259,7 +256,7 @@ def train_sft(config: SnailConfig, run: wandb.Run, checkpoint: dict | None = Non
                 f"Time: {epoch_time:.1f} min"
             )
 
-    except (KeyboardInterrupt, Exception) as exc:
+    except (KeyboardInterrupt, Exception):
         if updating:
             # An exception inside backward/step may leave partial gradients or weights.
             raise
@@ -269,9 +266,7 @@ def train_sft(config: SnailConfig, run: wandb.Run, checkpoint: dict | None = Non
             scaler=scaler,
         )
         console.print(f"Checkpoint saved at global_step {global_step} / {total_steps}")
-        if not isinstance(exc, KeyboardInterrupt):
-            raise
-        return
+        raise
 
     # Apply remaining accumulated gradients from the last partial accumulation cycle
     if has_pending_grads:
@@ -292,56 +287,6 @@ def train_sft(config: SnailConfig, run: wandb.Run, checkpoint: dict | None = Non
     if valid_loss_monitor.losses:
         valid_loss_monitor.finalize(save_path=os.path.join(save_model_dir, "valid_loss_curve.png"))
 
+
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="MiniSnail SFT")
-    parser.add_argument("--config_path", type=str, help="Path to config JSON file")
-    args = parser.parse_args()
-
-    # 1. Load configuration
-    if args.config_path:
-        config = SnailConfig.from_json(args.config_path)
-        console.print(f"Loaded config from {args.config_path}")
-    elif os.path.exists("config.json"):
-        config = SnailConfig.from_json("config.json")
-        console.print("Loaded config from default config.json")
-    else:
-        config = DEFAULT_CONFIG
-        console.print("Loaded default config")
-    
-    # 2. Load checkpoint
-    if config.training.use_checkpoint:
-        checkpoint = load_checkpoint(config.training.from_checkpoint)
-        console.print(f"Loaded checkpoint from {config.training.from_checkpoint}, global_step: {checkpoint['global_step']}, wandb_id: {checkpoint['wandb_id']}")
-    else:
-        checkpoint = None
-    
-    # 3. Start a new wandb run to track this script.
-    if config.training.use_checkpoint:
-        run = wandb.init(
-            # Set the wandb entity where your project will be logged (generally your team name).
-            entity=config.wandb.entity,
-            # Set the wandb project where this run will be logged.
-            project=config.wandb.project,
-            # Track hyperparameters and run metadata.
-            config=config,
-            id=checkpoint['wandb_id'],
-            resume="allow",
-        )
-        console.print(f"Resumed training from checkpoint, id: {run.id}")
-    else:
-        run = wandb.init(
-            # Set the wandb entity where your project will be logged (generally your team name).
-            entity=config.wandb.entity,
-            # Set the wandb project where this run will be logged.
-            project=config.wandb.project,
-            # Track hyperparameters and run metadata.
-            config=config,
-        )
-        console.print(f"Started new training, id: {run.id}")
-
-    start_time = time.time()
-    train_sft(config, run, checkpoint)
-    end_time = time.time()
-
-    console.print(f"Training time: {end_time - start_time:.2f} seconds")
-    run.finish()
+    training_main("sft", train_sft)

@@ -224,7 +224,9 @@ __marimo__/
 *.npy
 
 config.json
-wandb
+swanlog/
+.swanlab
+*.swanlab
 .vscode
 *.pt
 train_loss_curve.png

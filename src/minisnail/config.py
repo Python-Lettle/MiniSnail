@@ -1,7 +1,6 @@
-from dataclasses import dataclass, field
-from typing import Optional, List
+from dataclasses import asdict, dataclass, field
+from typing import Optional
 import json
-import os
 import torch
 
 @dataclass
@@ -79,11 +78,13 @@ class GenerationConfig:
     repetition_penalty: float = 1.2
 
 @dataclass
-class WandbConfig:
-    """Wandb configuration"""
-    entity: str = "lettle-hong"
+class SwanLabConfig:
+    """SwanLab experiment tracking. Credentials are managed by the SDK."""
     project: str = "MiniSnail"
-    id: str | None = None
+    workspace: str | None = None
+    experiment_name: str | None = None
+    mode: str = "online"
+    logdir: str | None = None
 
 @dataclass
 class SnailConfig:
@@ -95,7 +96,7 @@ class SnailConfig:
     data: DataConfig = field(default_factory=DataConfig)
     system: SystemConfig = field(default_factory=SystemConfig)
     generation: GenerationConfig = field(default_factory=GenerationConfig)
-    wandb: WandbConfig = field(default_factory=WandbConfig)
+    swanlab: SwanLabConfig = field(default_factory=SwanLabConfig)
 
     def get_torch_dtype(self):
         """Keep trainable parameters in FP32. Only CUDA autocast uses lower precision."""
@@ -112,6 +113,11 @@ class SnailConfig:
     @classmethod
     def from_dict(cls, config_dict: dict) -> "SnailConfig":
         """Create configuration from dictionary"""
+        tracking = config_dict.get("swanlab")
+        if tracking is None:
+            # A legacy project name is portable. Account and run IDs are not.
+            legacy = config_dict.get("wandb") or {}
+            tracking = {"project": legacy["project"]} if legacy.get("project") else {}
         return cls(
             tokenizer=TokenizerConfig(**config_dict.get("tokenizer", {})),
             model=ModelConfig(**config_dict.get("model", {})),
@@ -120,7 +126,7 @@ class SnailConfig:
             data=DataConfig(**config_dict.get("data", {})),
             system=SystemConfig(**config_dict.get("system", {})),
             generation=GenerationConfig(**config_dict.get("generation", {})),
-            wandb=WandbConfig(**config_dict.get("wandb", {})),
+            swanlab=SwanLabConfig(**tracking),
         )
     
     @classmethod
@@ -132,16 +138,7 @@ class SnailConfig:
     
     def to_dict(self) -> dict:
         """Convert to dictionary"""
-        return {
-            "tokenizer": self.tokenizer.__dict__,
-            "model": self.model.__dict__,
-            "training": self.training.__dict__,
-            "scheduler": self.scheduler.__dict__,
-            "data": self.data.__dict__,
-            "system": self.system.__dict__,
-            "generation": self.generation.__dict__,
-            "wandb": self.wandb.__dict__,
-        }
+        return asdict(self)
     
     def to_json(self, json_path: str):
         """Save configuration to JSON file"""

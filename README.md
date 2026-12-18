@@ -1,6 +1,58 @@
 # MiniSnail
 Lettle's small language model is designed to simulate all the capabilities of a large model with a much smaller parameter model.
 
+## Conda 测试环境
+
+在项目根目录激活已有环境并运行测试。
+
+```bash
+conda activate minisnail
+python -m pytest -q
+```
+
+仅在需要新建环境时执行以下命令。依赖版本在 Apple Silicon Mac 上验证，本地包使用可编辑安装。
+
+```bash
+CONDA_SUBDIR=osx-arm64 conda create -n minisnail python=3.13 pip
+conda activate minisnail
+conda config --env --set subdir osx-arm64
+python -m pip install --index-url https://pypi.org/simple -r requirements-test.txt
+```
+
+## 使用 SwanLab 记录训练
+
+预训练和 SFT 默认使用 SwanLab 在线模式。安装 `requirements-test.txt` 后，首次使用在线模式时在终端运行 `swanlab login`，也可以通过环境变量 `SWANLAB_API_KEY` 提供凭据。请勿把密钥写进训练配置，在线模式会上传配置及训练日志。
+
+在训练配置 JSON 的顶层加入以下 `swanlab` 字段。省略时使用默认项目 `MiniSnail` 和当前登录账号的工作空间。
+
+```json
+{
+  "swanlab": {
+    "project": "MiniSnail",
+    "workspace": null,
+    "experiment_name": null,
+    "mode": "online",
+    "logdir": null
+  }
+}
+```
+
+准备好数据和各自的训练配置后，在项目根目录运行对应命令。两个入口都接受 `--config` 和 `--config_path`。
+
+```bash
+python scripts/train_lm.py --config config.json
+python scripts/train_sft.py --config sft_config.json
+```
+
+实验通过 `job_type` 区分 `lm` 和 `sft`，按全局训练步数记录 `train/loss`、`train/lr` 和 `valid/loss`。环境变量 `SWANLAB_MODE` 优先于配置文件。使用 `offline` 时只在本地保存日志，默认目录为 `./swanlog/`。使用 `disabled` 时跳过 SDK 初始化和日志记录。
+
+```bash
+SWANLAB_MODE=offline python scripts/train_lm.py --config config.json
+SWANLAB_MODE=disabled python scripts/train_sft.py --config sft_config.json
+```
+
+续训时设置 `training.use_checkpoint` 为 `true`，并通过 `training.from_checkpoint` 指定同一训练阶段的检查点。新检查点会保存 `swanlab_id`，在同一工作空间和项目中用该 ID 恢复实验。离线重启会生成新的日志目录。旧配置只沿用 `wandb.project`，显式提供的 `swanlab` 配置优先。原本可恢复的 W&B 检查点仍能恢复训练进度，首次切换时会创建新的 SwanLab 实验。
+
 ## 运行模型
 
 在项目根目录使用 Python 3.10 或更高版本。已有训练环境可直接运行下面的推理命令。新环境可先安装推理依赖和本地包。

@@ -74,7 +74,7 @@ def save_checkpoint(model, optimizer, global_step, run, out, *, signature, best_
         "epoch": epoch,
         "next_batch": next_batch,
         "data_signature": signature,
-        "wandb_id": getattr(run, "id", None),
+        "swanlab_id": getattr(run, "id", None),
         "best_val_loss": float(best_val_loss),
         "current_lr": current_lr,
         "gradients": {
