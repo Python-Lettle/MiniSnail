@@ -27,7 +27,7 @@ class ModelConfig:
 @dataclass
 class TrainingConfig:
     """Training configuration"""
-    epochs: int = 6000
+    epochs: int = 3
     batch_size: int = 32
     lr: float = 0
     betas: tuple[float, float] = (0.9, 0.95)
@@ -39,6 +39,11 @@ class TrainingConfig:
     from_weight: Optional[str] | None = None
     use_checkpoint: bool = False
     from_checkpoint: str | None = None
+    checkpoint_interval: int = 1000  # Completed micro-batches, 0 disables periodic saves.
+
+    def __post_init__(self):
+        if type(self.checkpoint_interval) is not int or self.checkpoint_interval < 0:
+            raise ValueError("training.checkpoint_interval must be a non-negative integer")
 
 @dataclass
 class SchedulerConfig:

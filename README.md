@@ -53,6 +53,26 @@ SWANLAB_MODE=disabled python scripts/train_sft.py --config sft_config.json
 
 续训时设置 `training.use_checkpoint` 为 `true`，并通过 `training.from_checkpoint` 指定同一训练阶段的检查点。新检查点会保存 `swanlab_id`，在同一工作空间和项目中用该 ID 恢复实验。离线重启会生成新的日志目录。旧配置只沿用 `wandb.project`，显式提供的 `swanlab` 配置优先。原本可恢复的 W&B 检查点仍能恢复训练进度，首次切换时会创建新的 SwanLab 实验。
 
+## 定期保存和恢复训练
+
+在配置文件的 `training` 中设置 `checkpoint_interval`，默认每 1000 个微批次保存一次，设为 0 可关闭定期保存。计数跨 epoch 累加，与日志的 global_step 一致。若同一步需要验证，先验证再保存。即使梯度累积尚未完成，也会保存待更新的梯度。
+
+定期检查点保存在 `data.save_model_dir` 下。预训练使用 `lm_checkpoint.pt`，SFT 使用 `sft_checkpoint.pt`。每个阶段只保留最新一份，先写临时文件再原子替换。不同实验建议使用独立目录。原有的中断保存仍使用 `checkpoint.pt`。
+
+例如，从预训练定期检查点续训时，在原配置的 `training` 中更新以下字段，其余参数保持不变。
+
+```json
+{
+  "training": {
+    "checkpoint_interval": 1000,
+    "use_checkpoint": true,
+    "from_checkpoint": "./output/lm_checkpoint.pt"
+  }
+}
+```
+
+重新运行对应的训练脚本即可。若训练总步数不足保存间隔，不会生成定期检查点。正常完成后推理请使用最终权重或最佳权重。
+
 ## 运行模型
 
 在项目根目录使用 Python 3.10 或更高版本。已有训练环境可直接运行下面的推理命令。新环境可先安装推理依赖和本地包。
@@ -72,7 +92,22 @@ python runs/run_lm.py --model-path ./output/model_best.pt --prompt "春天到了
 python runs/run_sft.py --model-path ./output/sft_best.pt --prompt "推荐一部有趣的电影。"
 ```
 
-两个入口都能读取训练检查点和单独保存的模型权重。省略 `--model-path` 时读取 `data.save_model_dir` 下的 `checkpoint.pt`，默认路径为 `./output/checkpoint.pt`。两个训练脚本使用相同的检查点文件名，切换模型时请核对路径。
+省略 `--prompt` 进入交互模式，模型只加载一次。提供 `--prompt` 时仍只生成一次并退出。
+
+```bash
+python runs/run_sft.py                # 默认携带上下文
+python runs/run_sft.py --no-context   # 每轮独立
+python runs/run_lm.py                 # 每次独立续写
+```
+
+两个入口均可输入 `/exit` 或 `/quit` 退出。SFT 支持 `/clear` 清空历史、`/context off` 关闭上下文并清空历史、`/context on` 重新开启。历史仅在当前进程中保留，生成时只使用最近的 `context_length` 个 token。
+
+未指定 `--model-path` 时，从 `data.save_model_dir`（默认 `./output/`）依次查找以下文件。
+
+- SFT 使用 `sft_best.pt` → `sft_new.pt` → `checkpoint.pt`。
+- 预训练使用 `model_best.pt` → `model_new.pt` → `checkpoint.pt`。
+
+若检查点声明的阶段不匹配，脚本会拒绝加载。未指定设备且配置的 CUDA 不可用时自动使用 CPU。
 
 默认使用 `system.device` 和 `generation` 中的采样参数。可以用 `--device cpu` 切换到 CPU，用 `--max-tokens 128` 限制新生成的 token 数。运行 `python runs/run_lm.py --help` 或 `python runs/run_sft.py --help` 查看完整参数。
 

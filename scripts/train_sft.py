@@ -164,6 +164,16 @@ def train_sft(config: SnailConfig, run=None, checkpoint: dict | None = None):
     console.print(f"Starting at epoch {start_epoch}, batch {resume_batch}")
     has_pending_grads = global_step % accumulation_steps != 0
     updating = False
+    interval = config.training.checkpoint_interval
+
+    def save_progress(filename):
+        save_checkpoint(
+            model, optimizer, global_step, run, os.path.join(save_model_dir, filename),
+            signature=signature, best_val_loss=valid_loss_monitor.min_loss, current_lr=current_lr,
+            scaler=scaler,
+        )
+        console.print(f"Saved {filename} at global_step {global_step} / {total_steps}")
+
     model.train()
 
     # 5. Train the model
@@ -247,6 +257,10 @@ def train_sft(config: SnailConfig, run=None, checkpoint: dict | None = None):
                             console.print(f"[green]New best model saved (valid loss: {val_loss_mean:.4f})")
                     model.train()
 
+                # Include validation results and any gradients awaiting an optimizer step.
+                if interval and global_step % interval == 0:
+                    save_progress("sft_checkpoint.pt")
+
             # Epoch end
             avg_epoch_loss = epoch_loss / max(epoch_steps, 1)
             epoch_time = (time.time() - epoch_start) / 60
@@ -260,12 +274,7 @@ def train_sft(config: SnailConfig, run=None, checkpoint: dict | None = None):
         if updating:
             # An exception inside backward/step may leave partial gradients or weights.
             raise
-        save_checkpoint(
-            model, optimizer, global_step, run, os.path.join(save_model_dir, "checkpoint.pt"),
-            signature=signature, best_val_loss=valid_loss_monitor.min_loss, current_lr=current_lr,
-            scaler=scaler,
-        )
-        console.print(f"Checkpoint saved at global_step {global_step} / {total_steps}")
+        save_progress("checkpoint.pt")
         raise
 
     # Apply remaining accumulated gradients from the last partial accumulation cycle
